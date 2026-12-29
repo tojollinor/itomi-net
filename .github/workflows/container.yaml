@@ -1,0 +1,42 @@
+name: Container image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: itomi-net-image-main
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Backend tests
+        run: python3 -m unittest discover -s tests -v
+      - name: JavaScript syntax
+        run: node --check static/app.js
+      - name: Build image
+        run: |
+          docker build --platform linux/amd64 --label org.opencontainers.image.source=https://github.com/tojollinor/itomi-net --label org.opencontainers.image.revision=${{ github.sha }} -t ghcr.io/tojollinor/itomi-net:latest .
+      - name: Smoke test
+        run: |
+          docker run --rm --entrypoint python ghcr.io/tojollinor/itomi-net:latest -m py_compile /app/server.py
+          docker run --rm --entrypoint nmap ghcr.io/tojollinor/itomi-net:latest --version
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish image
+        run: |
+          docker tag ghcr.io/tojollinor/itomi-net:latest ghcr.io/tojollinor/itomi-net:sha-${{ github.sha }}
+          docker push ghcr.io/tojollinor/itomi-net:sha-${{ github.sha }}
+          docker push ghcr.io/tojollinor/itomi-net:latest

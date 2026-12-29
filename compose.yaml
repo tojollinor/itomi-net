@@ -1,6 +1,6 @@
 services:
   itomi-net:
-    build: .
+    image: ghcr.io/tojollinor/itomi-net:${ITOMI_IMAGE_TAG:-latest}
     restart: unless-stopped
     network_mode: host
     environment:

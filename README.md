@@ -9,10 +9,20 @@ Docker Engine mit Compose v2 vorausgesetzt. Für lokale ARP-Erkennung ist Host-N
 ```sh
 cp .env.example .env
 nano .env
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
 
-In `.env` ein eigenes Passwort (mind. 12 Zeichen) einstellen. Standard: `http://127.0.0.1:8787`, Benutzer `admin`. Für Zugriff vom LAN `ITOMI_BIND` passend setzen und HTTPS über einen Reverse Proxy nutzen. Basic-Auth ohne TLS verschlüsselt Zugangsdaten nicht. Keine WAN-Freigabe. Der Build benötigt Internetzugriff für Basisimages, Nmap und Simple Icons; im Betrieb werden keine externen Logo-CDNs benötigt.
+In `.env` ein eigenes Passwort (mind. 12 Zeichen) einstellen. Standard: `http://127.0.0.1:8787`, Benutzer `admin`. Für Zugriff vom LAN `ITOMI_BIND` passend setzen und HTTPS über einen Reverse Proxy nutzen. Basic-Auth ohne TLS verschlüsselt Zugangsdaten nicht. Keine WAN-Freigabe. Die Standard-Compose-Datei bezieht das fertige Image `ghcr.io/tojollinor/itomi-net:latest` (Linux/amd64). Der GitHub-Actions-Workflow baut und veröffentlicht das Image bei Pushes auf `main`. Falls das GHCR-Paket privat ist, muss der Betreiber es öffentlich stellen oder sich mit einem berechtigten Token bei GHCR anmelden. Im Betrieb werden keine externen Logo-CDNs benötigt.
+
+## Aktualisieren
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+Das Volume `itomi-data` bleibt erhalten. Für lokale Entwicklung: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
 
 ## Funktionen
 
