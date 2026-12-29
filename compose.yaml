@@ -1,0 +1,21 @@
+services:
+  itomi-net:
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      ITOMI_USER: ${ITOMI_USER:-admin}
+      ITOMI_PASSWORD: ${ITOMI_PASSWORD:?Set a strong ITOMI_PASSWORD in .env}
+      ITOMI_BIND: ${ITOMI_BIND:-127.0.0.1}
+      ITOMI_PORT: ${ITOMI_PORT:-8787}
+    volumes:
+      - itomi-data:/data
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+volumes:
+  itomi-data:
