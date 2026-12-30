@@ -4,7 +4,7 @@ RUN npm install --ignore-scripts --no-audit --no-fund simple-icons@14.15.0 && mk
 FROM python:3.13-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends nmap && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY server.py /app/
+COPY server.py integrations.py /app/
 COPY static /app/static
 COPY --from=logos /logos /app/static/logos
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 ITOMI_DB=/data/itomi.db ITOMI_BIND=127.0.0.1 ITOMI_PORT=8787

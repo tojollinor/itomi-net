@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, unquote
 import xml.etree.ElementTree as ET
+import integrations as integ
 
 ROOT=Path(__file__).parent
 DB=Path(os.environ.get('ITOMI_DB', '/data/itomi.db'))
@@ -35,6 +36,7 @@ def init():
         CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY,network TEXT,status TEXT,started TEXT,finished TEXT DEFAULT '',found INTEGER DEFAULT 0,detail TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,network TEXT NOT NULL,minutes INTEGER NOT NULL,enabled INTEGER NOT NULL,last_run REAL DEFAULT 0,services INTEGER DEFAULT 0);
         ''')
+        integ.init(c)
         if not c.execute("SELECT 1 FROM meta WHERE key='seeded'").fetchone():
             for n,name,color,start,children in GROUPS:
                 c.execute('INSERT INTO groups VALUES(?,?,?,?,?)',(str(n),name,color,f'10.{n}.0.0/16',None))
@@ -66,6 +68,8 @@ def snapshot():
         ds=[dict(r) for r in c.execute('SELECT * FROM devices ORDER BY name COLLATE NOCASE')]
         scans=[dict(r) for r in c.execute('SELECT * FROM scans ORDER BY started DESC,rowid DESC LIMIT 50')]
         ps=[dict(r) for r in c.execute('SELECT * FROM profiles ORDER BY network')]
+        sources=integ.public_sources(c)
+        integ.enrich(c,ds,sources)
     occupied={d[k] for d in ds for k in ('ip','target') if d[k]};bycode={g['code']:g for g in gs}
     for d in ds:
         d['services']=json.loads(d['services']);d['suggestion']=classify(d,gs)
@@ -78,9 +82,10 @@ def snapshot():
         if code in bycode and bycode[code]['parent'] is not None:
             n=ipaddress.ip_network(bycode[code]['prefix']);d['suggestion']['ip']=next((str(a) for a in n.hosts() if str(a) not in occupied),'')
         if d['last_seen']:
-            age=(datetime.now(timezone.utc)-datetime.fromisoformat(d['last_seen'])).total_seconds();d['status']='gesehen' if age<3600 else 'älterer Fund'
+            age=(datetime.now(timezone.utc)-datetime.fromisoformat(d['last_seen'])).total_seconds();d['status']='gesehen' if 0<=age<(900 if d['sources'] else 3600) else 'älterer Fund'
         else:d['status']='nicht gescannt'
-    return {'groups':gs,'devices':ds,'scans':scans,'profiles':ps}
+        if d['sources'] and all(s['source_state']!='verbunden' for s in d['sources']):d['status']='quelle nicht verfügbar'
+    return {'groups':gs,'devices':ds,'scans':scans,'profiles':ps,'integrations':sources}
 def save_device(data,id=None):
     with connect() as c:
         old=c.execute('SELECT * FROM devices WHERE id=?',(id,)).fetchone() if id else None
@@ -162,6 +167,86 @@ def scheduler():
                     start_scan(p['network'],bool(p['services']))
                     with connect() as c:c.execute('UPDATE profiles SET last_run=? WHERE id=?',(time.time(),p['id']))
         except Exception as e:print('Scheduler:',e,flush=True)
+def test_integration(data):
+    cfg=integ.config(data);key,secret=integ.credentials(data)
+    result=integ.collect(cfg,key,secret)
+    with connect() as c: summary=integ.preview(c,result['devices'],str(data.get('id','')))
+    return cfg,key,secret,result,summary
+
+
+def sync_integration(ident):
+    with integ.SYNC_LOCK:
+        with connect() as c:
+            row=c.execute('SELECT * FROM integrations WHERE id=?',(ident,)).fetchone()
+        if not row:raise ValueError('Integration nicht gefunden.')
+        cfg=json.loads(row['config'])
+        try:
+            key,secret=integ.read_secret(DB,ident);result=integ.collect(cfg,key,secret)
+        except Exception as exc:
+            result={'ok':False,'firmware':'','plugin_version':'','checks':[{'name':'connection','ok':False,'message':integ.safe_error(exc),'permission':''}],'total':0,'skipped':0,'devices':[]}
+        with connect() as c:
+            counts=integ.ingest(c,ident,result['devices'],classify,now) if result['ok'] else None
+            integ.record(c,ident,result,counts)
+        return {'ok':result['ok'],'checks':result['checks'],'counts':counts}
+
+
+def integration_action(path,method,data):
+    if method=='POST' and path=='/api/integrations/probe':
+        try:return integ.probe(integ.config(data))
+        except Exception as exc:return {'reachable':False,'trusted':False,'message':integ.safe_error(exc)}
+    if method=='POST' and path in ('/api/integrations/test','/api/integrations/save'):
+        cfg,key,secret,result,summary=test_integration(data)
+        response={k:v for k,v in result.items() if k!='devices'}
+        response['preview']=summary;response['sample']=result['devices'][:8]
+        if path.endswith('/test') or not result['ok']:return response
+        if data.get('readonly_confirmed') is not True:raise ValueError('Bitte den Schreibschutz des API-Benutzers bestätigen.')
+        ident=str(data.get('id') or uuid.uuid4());integ.secret_path(DB,ident)
+        with integ.SYNC_LOCK:
+            secret_file=integ.secret_path(DB,ident);previous_secret=None;secret_written=False
+            try:
+                with connect() as c:
+                    existing=c.execute('SELECT config FROM integrations WHERE id=?',(ident,)).fetchone()
+                    if existing:
+                        old=json.loads(existing['config'])
+                        if (old['host'],old['port'])!=(cfg['host'],cfg['port']):raise ValueError('Für eine andere Firewall bitte eine neue Integration erstellen.')
+                        if secret_file.exists():previous_secret=integ.read_secret(DB,ident)
+                    elif data.get('id'):raise ValueError('Integration nicht gefunden.')
+                    # Credentials are written only after successful validation and explicit save.
+                    c.execute("INSERT INTO integrations(id,kind,config) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config",(ident,'opnsense',json.dumps(cfg)))
+                    counts=integ.ingest(c,ident,result['devices'],classify,now);integ.record(c,ident,result,counts)
+                    integ.write_secret(DB,ident,key,secret);secret_written=True
+            except BaseException:
+                if secret_written:
+                    if previous_secret:integ.write_secret(DB,ident,*previous_secret)
+                    else:secret_file.unlink(missing_ok=True)
+                raise
+        response.update(id=ident,counts=counts);return response
+    m=re.fullmatch(r'/api/integrations/([0-9a-f-]{36})(/sync)?',path)
+    if m:
+        ident=m.group(1)
+        if method=='POST' and m.group(2):return sync_integration(ident)
+        if method=='DELETE' and not m.group(2):
+            with integ.SYNC_LOCK:
+                with connect() as c:
+                    if not c.execute('DELETE FROM integrations WHERE id=?',(ident,)).rowcount:raise ValueError('Integration nicht gefunden.')
+                integ.secret_path(DB,ident).unlink(missing_ok=True)
+            return {'ok':True}
+    raise ValueError('Unbekannte Integrationsaktion.')
+
+
+def integration_scheduler():
+    while True:
+        time.sleep(5)
+        try:
+            with connect() as c: sources=integ.public_sources(c)
+            for source in sources:
+                last=source['last_attempt']
+                if not last or time.time()-datetime.fromisoformat(last).timestamp()>=source['config']['interval']:
+                    sync_integration(source['id'])
+        except Exception:
+            # Never log connection credentials or raw remote responses.
+            print('Integrations-Scheduler: Synchronisierung fehlgeschlagen.',flush=True)
+
 class Handler(BaseHTTPRequestHandler):
     def respond(self,obj,status=200):self.send_bytes(json.dumps(obj,ensure_ascii=False).encode(),status,'application/json; charset=utf-8')
     def send_bytes(self,b,status,typ):
@@ -179,12 +264,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self.auth():return
         p=urlparse(self.path).path
         if p=='/api/state':return self.respond(snapshot())
+        if p=='/api/integrations':
+            with connect() as c:return self.respond(integ.public_sources(c))
         if p=='/api/export':return self.respond(snapshot())
         if p=='/api/export.csv':
             s=io.StringIO();w=csv.writer(s);keys=['name','ip','target','mac','vendor','group_code','kind','notes'];w.writerow(keys)
             for d in snapshot()['devices']:w.writerow([("'"+str(d[k])) if str(d[k]).startswith(('=','+','-','@','\t','\r')) else d[k] for k in keys])
             return self.send_bytes(s.getvalue().encode('utf-8-sig'),200,'text/csv; charset=utf-8')
-        static={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}
+        static={'/':'index.html','/app.js':'app.js','/integrations.js':'integrations.js','/style.css':'style.css'}
         if p in static: f=ROOT/'static'/static[p];typ={'html':'text/html','js':'application/javascript','css':'text/css'}[f.suffix[1:]]
         elif re.fullmatch(r'/logos/[a-z0-9]+\.svg',p):f=ROOT/'static'/p.lstrip('/');typ='image/svg+xml'
         else:return self.respond({'error':'Nicht gefunden'},404)
@@ -197,12 +284,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self.auth():return
         try:
             p=urlparse(self.path).path;b=self.body();parts=p.strip('/').split('/')
+            if p.startswith('/api/integrations'):
+                return self.respond(integration_action(p,method,b))
             if p=='/api/devices' and method=='POST':return self.respond({'id':save_device(b)},201)
             if len(parts)==3 and parts[:2]==['api','devices']:
                 id=parts[2]
                 if method=='PUT':return self.respond({'id':save_device(b,id)})
                 if method=='DELETE':
-                    with connect() as c:c.execute("UPDATE devices SET parent_id='' WHERE parent_id=?",(id,));c.execute('DELETE FROM devices WHERE id=?',(id,))
+                    with connect() as c:c.execute("UPDATE devices SET parent_id='' WHERE parent_id=?",(id,));c.execute('DELETE FROM devices WHERE id=?',(id,));c.execute('DELETE FROM integration_devices WHERE device_id=?',(id,));c.execute('DELETE FROM integration_addresses WHERE device_id=?',(id,))
                     return self.respond({'ok':True})
             if p=='/api/scan' and method=='POST':return self.respond({'id':start_scan(b['network'],bool(b.get('services')))},202)
             if p=='/api/groups' and method=='POST':
@@ -234,4 +323,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:print(e,flush=True);return self.respond({'error':'Interner Fehler'},500)
 if __name__=='__main__':
     if not PASSWORD or len(PASSWORD)<12:raise SystemExit('ITOMI_PASSWORD muss mindestens 12 Zeichen enthalten.')
-    init();threading.Thread(target=scheduler,daemon=True).start();ThreadingHTTPServer((os.environ.get('ITOMI_BIND','127.0.0.1'),int(os.environ.get('ITOMI_PORT','8787'))),Handler).serve_forever()
+    init();threading.Thread(target=scheduler,daemon=True).start();threading.Thread(target=integration_scheduler,daemon=True).start()
+    address=(os.environ.get('ITOMI_BIND','127.0.0.1'),int(os.environ.get('ITOMI_PORT','8787')))
+    httpd=ThreadingHTTPServer(address,Handler);print(f'IToMi-Net 0.2.0 · HTTP {address[0]}:{address[1]} · SQLite bereit',flush=True);httpd.serve_forever()
